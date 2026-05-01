@@ -1,0 +1,219 @@
+require('dotenv').config();
+
+const {
+  Client,
+  GatewayIntentBits,
+  ActionRowBuilder,
+  ButtonBuilder,
+  ButtonStyle,
+  EmbedBuilder,
+  REST,
+  Routes,
+  SlashCommandBuilder
+} = require('discord.js');
+
+const mongoose = require('mongoose');
+
+// 🔐 ENV
+const { TOKEN, OWNER_ID, GUILD_ID, MONGO_URI, CLIENT_ID } = process.env;
+
+// 🧠 DATABASE
+mongoose.connect(MONGO_URI)
+  .then(() => console.log("✅ MongoDB Connected"))
+  .catch(err => console.error(err));
+
+const suggestionSchema = new mongoose.Schema({
+  messageId: String,
+  upvotes: [String],
+  downvotes: [String],
+  status: String,
+  author: String,
+  locked: Boolean
+});
+
+const setupSchema = new mongoose.Schema({
+  guildId: String,
+  channelId: String
+});
+
+const Suggestion = mongoose.model("Suggestion", suggestionSchema);
+const Setup = mongoose.model("Setup", setupSchema);
+
+// 🤖 CLIENT
+const client = new Client({
+  intents: [GatewayIntentBits.Guilds]
+});
+
+const isOwner = (id) => id === OWNER_ID;
+
+// 📌 SLASH COMMANDS
+const commands = [
+  new SlashCommandBuilder()
+    .setName('setup')
+    .setDescription('Setup suggestion channel')
+    .addChannelOption(opt =>
+      opt.setName('channel').setDescription('Channel').setRequired(true)
+    ),
+
+  new SlashCommandBuilder()
+    .setName('suggest')
+    .setDescription('Create suggestion')
+    .addStringOption(opt =>
+      opt.setName('text').setDescription('Suggestion').setRequired(true)
+    )
+].map(cmd => cmd.toJSON());
+
+// 🚀 REGISTER COMMANDS
+const rest = new REST({ version: '10' }).setToken(TOKEN);
+
+(async () => {
+  try {
+    await rest.put(
+      Routes.applicationGuildCommands(CLIENT_ID, GUILD_ID),
+      { body: commands }
+    );
+    console.log("✅ Slash commands registered");
+  } catch (err) {
+    console.error(err);
+  }
+})();
+
+// READY
+client.once('ready', () => {
+  console.log(`🚀 Logged in as ${client.user.tag}`);
+});
+
+// ⚡ INTERACTIONS
+client.on('interactionCreate', async (i) => {
+  try {
+    if (i.guildId !== GUILD_ID) return;
+
+    // ⚙️ SETUP
+    if (i.isChatInputCommand() && i.commandName === 'setup') {
+      if (!isOwner(i.user.id)) {
+        return i.reply({ content: "❌ Owner only!", ephemeral: true });
+      }
+
+      const channel = i.options.getChannel('channel');
+
+      await Setup.findOneAndUpdate(
+        { guildId: i.guildId },
+        { channelId: channel.id },
+        { upsert: true }
+      );
+
+      return i.reply(`✅ Setup done in ${channel}`);
+    }
+
+    // 💡 SUGGEST
+    if (i.isChatInputCommand() && i.commandName === 'suggest') {
+      const setup = await Setup.findOne({ guildId: i.guildId });
+      if (!setup) return i.reply("⚠️ Run /setup first");
+
+      const text = i.options.getString('text');
+      const channel = await client.channels.fetch(setup.channelId);
+
+      const embed = new EmbedBuilder()
+        .setAuthor({ name: i.user.tag, iconURL: i.user.displayAvatarURL() })
+        .setTitle("💡 New Suggestion")
+        .setDescription(`> ${text}`)
+        .setColor("#5865F2")
+        .addFields(
+          { name: "👍 Upvotes", value: "`0`", inline: true },
+          { name: "👎 Downvotes", value: "`0`", inline: true },
+          { name: "📊 Ratio", value: "`0%`", inline: true },
+          { name: "📌 Status", value: "🟡 Pending" }
+        )
+        .setTimestamp();
+
+      const row = new ActionRowBuilder().addComponents(
+        new ButtonBuilder().setCustomId('up').setLabel('👍').setStyle(ButtonStyle.Success),
+        new ButtonBuilder().setCustomId('down').setLabel('👎').setStyle(ButtonStyle.Danger),
+        new ButtonBuilder().setCustomId('accept').setLabel('Accept').setStyle(ButtonStyle.Primary),
+        new ButtonBuilder().setCustomId('deny').setLabel('Deny').setStyle(ButtonStyle.Secondary)
+      );
+
+      const msg = await channel.send({ embeds: [embed], components: [row] });
+
+      // Thread
+      await msg.startThread({
+        name: `Discussion: ${i.user.username}`,
+        autoArchiveDuration: 1440
+      });
+
+      await Suggestion.create({
+        messageId: msg.id,
+        upvotes: [],
+        downvotes: [],
+        status: "🟡 Pending",
+        author: i.user.id,
+        locked: false
+      });
+
+      return i.reply({ content: "✅ Suggestion sent!", ephemeral: true });
+    }
+
+    // 🔘 BUTTONS
+    if (i.isButton()) {
+      const data = await Suggestion.findOne({ messageId: i.message.id });
+      if (!data) return;
+
+      if (data.locked) {
+        return i.reply({ content: "🔒 Closed", ephemeral: true });
+      }
+
+      const user = i.user.id;
+
+      if (i.customId === 'up') {
+        if (data.upvotes.includes(user)) {
+          return i.reply({ content: "Already voted!", ephemeral: true });
+        }
+        data.downvotes = data.downvotes.filter(u => u !== user);
+        data.upvotes.push(user);
+      }
+
+      if (i.customId === 'down') {
+        if (data.downvotes.includes(user)) {
+          return i.reply({ content: "Already voted!", ephemeral: true });
+        }
+        data.upvotes = data.upvotes.filter(u => u !== user);
+        data.downvotes.push(user);
+      }
+
+      if (i.customId === 'accept' || i.customId === 'deny') {
+        if (!isOwner(user)) {
+          return i.reply({ content: "❌ Owner only!", ephemeral: true });
+        }
+
+        data.status = i.customId === 'accept' ? "🟢 Accepted" : "🔴 Denied";
+        data.locked = true;
+
+        // DM user
+        try {
+          const u = await client.users.fetch(data.author);
+          u.send(`Your suggestion was ${data.status}`);
+        } catch {}
+      }
+
+      await data.save();
+
+      const total = data.upvotes.length + data.downvotes.length;
+      const percent = total ? Math.round((data.upvotes.length / total) * 100) : 0;
+
+      const updated = EmbedBuilder.from(i.message.embeds[0])
+        .setFields(
+          { name: "👍 Upvotes", value: `${data.upvotes.length}`, inline: true },
+          { name: "👎 Downvotes", value: `${data.downvotes.length}`, inline: true },
+          { name: "📊 Ratio", value: `${percent}%`, inline: true },
+          { name: "📌 Status", value: data.status }
+        );
+
+      await i.update({ embeds: [updated] });
+    }
+
+  } catch (err) {
+    console.error(err);
+  }
+});
+
+client.login(TOKEN);
